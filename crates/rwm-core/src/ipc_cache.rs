@@ -279,9 +279,9 @@ impl<'a> SlotLockGuard<'a> {
 
 impl Drop for SlotLockGuard<'_> {
     fn drop(&mut self) {
-        let _ =
-            self.lock
-                .compare_exchange(self.owner_pid, 0, Ordering::Release, Ordering::Relaxed);
+        let _ = self
+            .lock
+            .compare_exchange(self.owner_pid, 0, Ordering::Release, Ordering::Relaxed);
     }
 }
 
@@ -529,7 +529,8 @@ impl SharedCacheClient {
     pub fn open_named(name: &str) -> Option<Self> {
         let wide = wide_null(name);
         let handle =
-            unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) }.ok()?;
+            unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) }
+                .ok()?;
         let mapping = unsafe { MappingView::from_handle(handle) }.ok()?;
         let client = Self { mapping };
         client.is_valid().then_some(client)
@@ -572,13 +573,7 @@ impl SharedCacheClient {
     /// Lock-free check whether `rwm-host.exe` currently has an active context menu open.
     #[inline]
     pub fn is_host_tracking(&self) -> bool {
-        self.is_valid()
-            && self
-                .mapping
-                .region()
-                .host_tracking
-                .load(Ordering::Acquire)
-                != 0
+        self.is_valid() && self.mapping.region().host_tracking.load(Ordering::Acquire) != 0
     }
 
     /// Lock-free, zero-allocation readiness check (approx. 15 ns).
@@ -766,10 +761,56 @@ mod tests {
         assert!(client.try_write_prefetch(1, false, 1, &too_big).is_none());
         assert!(client.try_write_prefetch(1, false, 1, &[]).is_none());
 
-        host.mapping.region().prefetch.seq.store(3, Ordering::Release);
+        host.mapping
+            .region()
+            .prefetch
+            .seq
+            .store(3, Ordering::Release);
         assert!(host.read_prefetch().is_none());
         host.mapping.region().show.seq.store(5, Ordering::Release);
         assert!(host.read_show().is_none());
+    }
+
+    #[test]
+    fn abi_and_magic_mismatch_reject_stale_clients() {
+        let name = unique_mapping();
+        let host = SharedCacheHost::create_named(&name).unwrap();
+        host.set_host_info(4242, 0x4242);
+        host.publish_slots(&[(0xABCD, now_tick_ms() + 60_000)]);
+        let client = SharedCacheClient::open_named(&name).unwrap();
+        assert!(client.is_valid());
+        assert!(client.is_ready_or_in_flight(0xABCD, now_tick_ms()));
+
+        let region = host.mapping.region();
+        // A client built against another ABI must not trust this region at all.
+        region.abi_version.store(ABI_VERSION + 1, Ordering::Release);
+        assert!(!client.is_valid());
+        assert!(SharedCacheClient::open_named(&name).is_none());
+        assert!(!client.is_ready_or_in_flight(0xABCD, now_tick_ms()));
+        assert!(client.try_write_prefetch(1, false, 1, &[1]).is_none());
+        assert!(client
+            .try_write_show(&ShowRequest {
+                request_seq: 0,
+                key_hash: 1,
+                clipboard_seq: 1,
+                anchor_x: 0,
+                anchor_y: 0,
+                defview_hwnd: 1,
+                explorer_root_hwnd: 1,
+                no_animation: true,
+            })
+            .is_none());
+
+        region.abi_version.store(ABI_VERSION, Ordering::Release);
+        assert!(client.is_valid());
+        // A region that is not ours (cleared or corrupt magic) is rejected the same way.
+        region.magic.store(0xC0DE_1234, Ordering::Release);
+        assert!(!client.is_valid());
+        assert!(!client.is_ready_or_in_flight(0xABCD, now_tick_ms()));
+
+        region.magic.store(CACHE_MAGIC, Ordering::Release);
+        assert!(client.is_valid());
+        assert!(client.is_ready_or_in_flight(0xABCD, now_tick_ms()));
     }
 
     #[test]
@@ -778,7 +819,9 @@ mod tests {
         let host1 = SharedCacheHost::create_named(&name).unwrap();
         host1.set_host_info(1111, 0x1111);
         let client = SharedCacheClient::open_named(&name).unwrap();
-        assert!(client.try_write_prefetch(0x1234, false, 1, &[1, 2, 3]).is_some());
+        assert!(client
+            .try_write_prefetch(0x1234, false, 1, &[1, 2, 3])
+            .is_some());
 
         // Simulate abrupt host restart while client still holds the section open.
         drop(host1);
@@ -800,7 +843,9 @@ mod tests {
         assert_eq!(region.prefetch.seq.load(Ordering::Acquire) & 1, 0);
 
         // Fresh write succeeds after dead-owner recovery.
-        assert!(client.try_write_prefetch(0x9999, false, 2, &[9, 8]).is_some());
+        assert!(client
+            .try_write_prefetch(0x9999, false, 2, &[9, 8])
+            .is_some());
         let read = host2.read_prefetch().unwrap();
         assert_eq!(read.key_hash, 0x9999);
         assert_eq!(read.pidl_bytes, vec![9, 8]);

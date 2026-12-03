@@ -25,6 +25,9 @@ impl Drop for Scratch {
 fn rwm(scratch: &Scratch) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rwm"));
     command.env("RWM_CONFIG", scratch.0.join("config.toml"));
+    // Keep the kill switch, metrics snapshot, and install paths out of the real profile so
+    // these assertions describe the binary rather than whatever this machine happens to run.
+    command.env("LOCALAPPDATA", &scratch.0);
     command
 }
 fn run(command: &mut Command) -> Output {
@@ -110,6 +113,8 @@ fn read_only_status_and_handlers_json_are_machine_readable() {
     assert!(report["config"]["valid"].as_bool().unwrap());
     assert!(report["host_running"].is_boolean());
     assert!(report["host_cache_active"].is_boolean());
+    assert_eq!(report["kill_switch_active"], false);
+    assert!(report["cache_metrics"].is_null());
     let handlers = run(rwm(&scratch).args(["handlers", "list", "--json"]));
     assert!(handlers.status.success());
     assert!(json(&handlers).is_array());
@@ -154,10 +159,45 @@ fn doctor_warns_actionably_on_legacy_v01_config() {
     let cfg = checks.iter().find(|c| c["name"] == "Config").unwrap();
     assert!(cfg["ok"].as_bool().unwrap());
     assert!(cfg["warning"].as_bool().unwrap());
-    assert!(cfg["detail"]
+    assert!(cfg["detail"].as_str().unwrap().contains("rwm config reset"));
+
+    let kill_switch = checks
+        .iter()
+        .find(|c| c["name"] == "Kill switch")
+        .expect("doctor reports the emergency stop state");
+    assert!(kill_switch["ok"].as_bool().unwrap());
+    assert!(!kill_switch["warning"].as_bool().unwrap());
+    let metrics = checks
+        .iter()
+        .find(|c| c["name"] == "Cache metrics")
+        .expect("doctor reports whether a host snapshot exists");
+    assert!(metrics["detail"]
         .as_str()
         .unwrap()
-        .contains("rwm config reset"));
+        .contains("no snapshot yet"));
+}
+
+#[test]
+fn kill_switch_file_disables_the_hook_and_is_reported() {
+    let scratch = Scratch::new("kill_switch");
+    let data_dir = scratch.0.join("RustWindowsMenu");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("DISABLE_HOOK"), b"").unwrap();
+    let status = json(&run(rwm(&scratch).args(["status", "--json"])));
+    assert_eq!(status["kill_switch_active"], true);
+    let doctor = json(&run(rwm(&scratch).args(["doctor", "--json"])));
+    let kill_switch = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Kill switch")
+        .unwrap()
+        .clone();
+    assert!(kill_switch["warning"].as_bool().unwrap());
+    assert!(kill_switch["detail"]
+        .as_str()
+        .unwrap()
+        .contains("DISABLE_HOOK"));
 }
 
 #[allow(dead_code)]

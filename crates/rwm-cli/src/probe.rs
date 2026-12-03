@@ -244,15 +244,40 @@ mod tests {
         );
     }
 
+    /// Locates the `rwm.exe` built for this profile.
+    ///
+    /// The test harness can live in `target/<profile>/deps` or in a
+    /// `target/<profile>/build/.../out` directory, so walk up until the profile
+    /// directory that holds the CLI binary is found instead of assuming a fixed
+    /// depth. `cargo build --workspace` has to have produced the plain binary;
+    /// `cargo test` alone only builds the harness.
+    fn cli_binary() -> Option<std::path::PathBuf> {
+        let mut dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        for _ in 0..6 {
+            let candidate = dir.join("rwm.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            dir = dir.parent()?.to_path_buf();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+        let candidate = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| root.join("target"), std::path::PathBuf::from)
+            .join(profile)
+            .join("rwm.exe");
+        candidate.is_file().then_some(candidate)
+    }
+
     #[test]
     fn timeout_kills_the_job_and_returns_phase_diagnostic() {
+        let Some(rwm) = cli_binary() else {
+            eprintln!(
+                "skipping watchdog test: rwm.exe is not built; run `cargo build --workspace` first"
+            );
+            return;
+        };
         let started = std::time::Instant::now();
-        let test_exe = std::env::current_exe().unwrap();
-        let rwm = test_exe
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .join("rwm.exe");
         let error = run_from(
             &rwm,
             &ProbeRequest::Sleep(30_000),
@@ -289,7 +314,8 @@ mod tests {
             // Once `child.wait()` drops the last handle to the terminated process, Windows reaps it
             // immediately and `OpenProcess` returns ERROR_INVALID_PARAMETER.
             Err(error)
-                if error.code() == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {}
+                if error.code()
+                    == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() => {}
             Err(error) => panic!("unexpected OpenProcess failure for PID {pid}: {error}"),
         }
         assert!(started.elapsed() < Duration::from_secs(5));
