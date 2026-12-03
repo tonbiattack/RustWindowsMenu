@@ -3,7 +3,7 @@ use std::hash::Hasher;
 use std::io;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -39,8 +39,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuDefaultItem, GetMenuItemCount,
     GetMenuItemInfoW, RemoveMenu, SystemParametersInfoW, TrackPopupMenuEx, GMDI_USEDISABLED, HMENU,
-    MENUITEMINFOW, MF_BYPOSITION, MFS_CHECKED, MFS_DISABLED, MFT_BITMAP, MFT_OWNERDRAW,
-    MFT_SEPARATOR, MF_SEPARATOR as WMF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_CHECKMARKS,
+    MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFT_BITMAP, MFT_OWNERDRAW, MFT_SEPARATOR,
+    MF_BYPOSITION, MF_SEPARATOR as WMF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_CHECKMARKS,
     MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
     TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_DRAWITEM,
     WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
@@ -57,6 +57,27 @@ const DRIVE_REMOVABLE_TYPE: u32 = 2;
 const DRIVE_FIXED_TYPE: u32 = 3;
 const DRIVE_CDROM_TYPE: u32 = 5;
 const DRIVE_RAMDISK_TYPE: u32 = 6;
+
+/// Paths without a drive letter (UNC shares, shell-namespace items) never reach the
+/// speculative cache: a slow network round trip inside the click path is worse than
+/// Explorer's own menu.
+fn drive_letter_of(path: &Path) -> Option<u8> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+        _ => None,
+    }
+}
+
+/// Drive types whose menus are cheap enough to prebuild ahead of the click.
+fn drive_type_allows_host_cache(drive_type: u32) -> bool {
+    matches!(
+        drive_type,
+        DRIVE_REMOVABLE_TYPE | DRIVE_FIXED_TYPE | DRIVE_CDROM_TYPE | DRIVE_RAMDISK_TYPE
+    )
+}
 
 const FIRST_ID: u32 = 1;
 const LAST_ID: u32 = 0x7F00;
@@ -461,22 +482,12 @@ impl SelectionKey {
 
     /// True when the primary target maps to a non-network local filesystem drive path.
     pub fn is_local_filesystem(&self) -> bool {
-        let Some(path) = self.primary_fs_path() else {
+        let Some(drive) = self.primary_fs_path().and_then(|path| drive_letter_of(&path)) else {
             return false;
-        };
-        let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
-            return false;
-        };
-        let drive = match prefix.kind() {
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-            _ => return false,
         };
         let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
         let drive_type = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-        matches!(
-            drive_type,
-            DRIVE_REMOVABLE_TYPE | DRIVE_FIXED_TYPE | DRIVE_CDROM_TYPE | DRIVE_RAMDISK_TYPE
-        )
+        drive_type_allows_host_cache(drive_type)
     }
 
     pub fn from_paths(
@@ -653,10 +664,7 @@ impl NativeMenu {
     }
 
     /// Builds a native context menu from a pre-captured [`SelectionKey`] (on any STA thread).
-    pub fn build_from_selection(
-        owner: HWND,
-        selection: SelectionKey,
-    ) -> Result<Self, ShellError> {
+    pub fn build_from_selection(owner: HWND, selection: SelectionKey) -> Result<Self, ShellError> {
         let menu = context_menu_from_pidls(owner, &selection)?;
         Self::query(menu, selection)
     }
@@ -966,9 +974,8 @@ fn canonical_verb_from_iface(menu: &IContextMenu, offset: usize) -> Option<Strin
     }
     let len = buffer.iter().position(|&byte| byte == 0)?;
     let mut wide = [0u16; 512];
-    let len = unsafe {
-        MultiByteToWideChar(CP_ACP, Default::default(), &buffer[..len], Some(&mut wide))
-    };
+    let len =
+        unsafe { MultiByteToWideChar(CP_ACP, Default::default(), &buffer[..len], Some(&mut wide)) };
     (len > 0).then(|| String::from_utf16_lossy(&wide[..len as usize]))
 }
 
@@ -1253,8 +1260,8 @@ fn apply_to_hmenu(
         let after_count = menu_item_count(hmenu);
         let mut is_sep = Vec::with_capacity(after_count as usize);
         for index in 0..after_count {
-            let sep = menu_info(hmenu, index)
-                .is_some_and(|(info, _)| info.fType.contains(MFT_SEPARATOR));
+            let sep =
+                menu_info(hmenu, index).is_some_and(|(info, _)| info.fType.contains(MFT_SEPARATOR));
             is_sep.push(sep);
         }
         for pos in orphan_separator_positions(&is_sep).into_iter().rev() {
@@ -1437,6 +1444,88 @@ mod tests {
     }
 
     #[test]
+    fn network_and_unknown_drives_fall_back_to_the_native_menu() {
+        // UNC paths have no drive letter, so they are rejected before any network I/O.
+        assert_eq!(drive_letter_of(Path::new(r"\\server\share\file.txt")), None);
+        assert_eq!(drive_letter_of(Path::new(r"C:\Windows")), Some(b'C'));
+        assert_eq!(drive_letter_of(Path::new(r"\\?\C:\Windows")), Some(b'C'));
+
+        // DRIVE_REMOTE (4) and DRIVE_NO_ROOT_DIR (1) must not reach the speculative cache,
+        // otherwise a slow share would stall the click path.
+        assert!(drive_type_allows_host_cache(DRIVE_FIXED_TYPE));
+        assert!(drive_type_allows_host_cache(DRIVE_REMOVABLE_TYPE));
+        assert!(drive_type_allows_host_cache(DRIVE_CDROM_TYPE));
+        assert!(drive_type_allows_host_cache(DRIVE_RAMDISK_TYPE));
+        assert!(!drive_type_allows_host_cache(4));
+        assert!(!drive_type_allows_host_cache(1));
+        assert!(!drive_type_allows_host_cache(0));
+    }
+
+    #[test]
+    fn cache_keys_track_selection_rename_shift_and_clipboard() {
+        let _sta = ComStaGuard::initialize();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let manifest = repo.join("Cargo.toml");
+        let lock = repo.join("Cargo.lock");
+
+        // The same selection always produces the same key, so a warm entry is reused.
+        let ab = SelectionKey::from_paths(&[manifest.clone(), lock.clone()], false, false).unwrap();
+        let ab_again =
+            SelectionKey::from_paths(&[manifest.clone(), lock.clone()], false, false).unwrap();
+        assert!(ab.matches(&ab_again));
+        assert_eq!(ab.cache_key_hash(7), ab_again.cache_key_hash(7));
+
+        // A different selection must never hit the previous entry.
+        let a_only =
+            SelectionKey::from_paths(std::slice::from_ref(&manifest), false, false).unwrap();
+        assert!(!ab.matches(&a_only));
+        assert_ne!(ab.cache_key_hash(7), a_only.cache_key_hash(7));
+
+        // Shift opens the extended verb set, so it is a different menu.
+        let ab_shift =
+            SelectionKey::from_paths(&[manifest.clone(), lock.clone()], false, true).unwrap();
+        assert!(!ab.matches(&ab_shift));
+        assert_ne!(ab.cache_key_hash(7), ab_shift.cache_key_hash(7));
+
+        // Clipboard content changes paste verbs; the sequence number is part of the key.
+        assert_ne!(ab.cache_key_hash(7), ab_again.cache_key_hash(8));
+
+        // Folder background is not the same target as an item inside that folder.
+        let background =
+            SelectionKey::from_paths(std::slice::from_ref(&repo.to_path_buf()), true, false)
+                .unwrap();
+        assert!(background.is_background());
+        assert_eq!(background.item_count(), 0);
+        assert_ne!(background.cache_key_hash(7), ab.cache_key_hash(7));
+
+        // A rename yields a different PIDL, so a stale entry cannot be matched to the new name.
+        let temp_dir = std::env::temp_dir().join(format!("rwm_key_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let original = temp_dir.join("original.txt");
+        let renamed = temp_dir.join("renamed.txt");
+        std::fs::write(&original, b"a").unwrap();
+        let before =
+            SelectionKey::from_paths(std::slice::from_ref(&original), false, false).unwrap();
+        std::fs::rename(&original, &renamed).unwrap();
+        let after = SelectionKey::from_paths(std::slice::from_ref(&renamed), false, false).unwrap();
+        assert!(!before.matches(&after));
+        assert_ne!(before.cache_key_hash(1), after.cache_key_hash(1));
+
+        // Re-creating the same name reuses the PIDL: only the TTL bounds that staleness, which is
+        // why the host cache expires entries after `host_cache_ttl_ms` instead of trusting them.
+        std::fs::write(&original, b"b").unwrap();
+        let recreated =
+            SelectionKey::from_paths(std::slice::from_ref(&original), false, false).unwrap();
+        assert!(before.matches(&recreated));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     #[ignore = "requires a local Windows desktop to host IExplorerBrowser"]
     fn owned_explorer_browser_builds_native_and_virtual_menus() {
         let _ole = OleGuard::initialize().unwrap();
@@ -1502,9 +1591,15 @@ mod tests {
 
     #[test]
     fn orphan_separator_positions_removes_leading_trailing_and_consecutive() {
-        assert_eq!(orphan_separator_positions(&[true, false, true, true, false, true]), vec![0, 3, 5]);
+        assert_eq!(
+            orphan_separator_positions(&[true, false, true, true, false, true]),
+            vec![0, 3, 5]
+        );
         assert_eq!(orphan_separator_positions(&[true, true]), vec![0, 1]);
-        assert_eq!(orphan_separator_positions(&[false, true, false]), Vec::<u32>::new());
+        assert_eq!(
+            orphan_separator_positions(&[false, true, false]),
+            Vec::<u32>::new()
+        );
     }
 
     #[test]
@@ -1523,10 +1618,18 @@ mod tests {
             "label:メモ帳で編集".to_string(),
             "Send with Tailscale...".to_string(),
         ];
-        assert!(item_matches_hidden(&rules, Some("pintohomefile"), "Pin to Favorites"));
+        assert!(item_matches_hidden(
+            &rules,
+            Some("pintohomefile"),
+            "Pin to Favorites"
+        ));
         assert!(item_matches_hidden(&rules, Some("delete"), "削除(D)"));
         assert!(item_matches_hidden(&rules, None, "メモ帳で編集"));
-        assert!(item_matches_hidden(&rules, Some("tailscale"), "Send with Tailscale..."));
+        assert!(item_matches_hidden(
+            &rules,
+            Some("tailscale"),
+            "Send with Tailscale..."
+        ));
         assert!(!item_matches_hidden(&rules, Some("open"), "開く"));
     }
 
@@ -1535,7 +1638,9 @@ mod tests {
         let menu = OwnedMenu::create_popup().unwrap();
         let append_str = |id: u32, text: &str| {
             let w = wide_null(text);
-            unsafe { AppendMenuW(menu.as_handle(), MF_STRING, id as usize, PCWSTR(w.as_ptr())).unwrap() };
+            unsafe {
+                AppendMenuW(menu.as_handle(), MF_STRING, id as usize, PCWSTR(w.as_ptr())).unwrap()
+            };
         };
         let append_sep = || {
             unsafe { AppendMenuW(menu.as_handle(), WMF_SEPARATOR, 0, PCWSTR::null()).unwrap() };

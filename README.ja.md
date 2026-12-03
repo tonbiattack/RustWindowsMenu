@@ -106,6 +106,32 @@ OS 標準項目、MSIX パッケージ動詞、有効なサードパーティ CO
 
 ホバー/選択の投機キャッシュヒット時、シェル待機時間は **`0.000 ms`** (`IPC handoff 0.0000 ms`) です。
 
+### v0.4.1 追加計測 (キャッシュ統計・アイドルコスト)
+
+`rwm bench` はホストが書き出すメトリクス (`%LOCALAPPDATA%\RustWindowsMenu\metrics.json`) と、アイドル時の CPU・メモリを併記するようになりました。
+Windows 11 26H2 (build 26300)、release ビルド、クラシックメニュー有効の実機での値です。
+
+| 計測 | 値 |
+|---|---:|
+| Cold root / query (ファイル, 12 MSIX) | `462.829 ms` / `409.601 ms` |
+| Warm root p50 / p95 | `47.277 / 49.111 ms` |
+| Warm query p50 / p95 | `46.489 / 47.853 ms` |
+| IPC handoff (合成 200 回) | `0.0001 ms` |
+| アイドル 10 秒: `rwm-host.exe` | CPU `0.00 %`, ワーキングセット `15.8 MB` |
+| アイドル 10 秒: `explorer.exe` (比較) | CPU `0.00 %`, ワーキングセット `417.0 MB` |
+| アイドル中の先読み回数 | `0` |
+
+```powershell
+rwm start
+rwm bench --runs 5 --idle-seconds 10 C:\apps\RustWindowsMenu
+rwm status --json   # 右クリック後のヒット率・クリック→表示 p50/p95
+rwm stop
+```
+
+- **クリック→表示** は、hook が表示要求を書き込んだ後、ホストが実際にポップアップを出すまでの実測です (Explorer 内のヒットテストと IPC 書き込みは含みません)。
+- **ヒット率** は `show_claimed / (show_claimed + show_missed)`。hook が claim せず Explorer 標準に落ちた回数はホストから見えないため、ホストが判定した分のみの値です。
+- 検証環境・互換性マトリクス・未検証項目・再現手順・既知の制限は [docs/compatibility.md](docs/compatibility.md) にまとめています。
+
 ### ゼロアロケーション Hotpath 計測 (`hotpath_cost --release`)
 
 [crates/rwm-core/tests/hotpath_cost.rs](crates/rwm-core/tests/hotpath_cost.rs) の独自 `GlobalAlloc` カウンタによる計測結果:
@@ -137,7 +163,7 @@ rwm start | stop | run
 rwm status [--json]
 rwm doctor [PATH] [--background] [--json]
 rwm inspect [PATH] [--background] [--extended] [--json]
-rwm bench [PATH] [--background] [--runs N] [--json]
+rwm bench [PATH] [--background] [--runs N] [--idle-seconds SECS] [--json]
 rwm optimize [PATH] [--background] [--threshold-ms MS] [--apply] [--json]
 rwm preview [PATH] [--background] [--extended] [--no-animation] [--raw]
 rwm ui [PATH] [--background] [--wait]
@@ -180,6 +206,22 @@ hidden_items = []
 - **緊急停止スイッチ (Kill Switch):** `%LOCALAPPDATA%\RustWindowsMenu\DISABLE_HOOK` に空ファイルを作成すると、アンインストールせずに即座にフックをバイパスできます。
 - アンインストール削除の前に所有マニフェスト (`current.json`) と親ディレクトリのリパースポイントを厳密に検証します。
 - 状態や IPC の前提条件が一致しない場合は、ただちにエクスプローラー標準のコンテキストメニューへフォールバックします。
+  - フック内で例外が起きた場合はブレーカーが以降の処理を恒久的に止め、共有メモリの ABI / `magic` / `BUILD_ID` が一致しないホスト・DLL は読み込まれません。
+  - ホストへの表示要求は 25 ms で打ち切り (`SendMessageTimeoutW` + `SMTO_ABORTIFHUNG`)、応答が無ければフック側でローカル構築します。
+  - Explorer が再起動しても 5 秒ごとの sweep がフックを張り直します。
+
+### 緊急停止と復旧
+
+| 状況 | 操作 |
+|---|---|
+| すぐに標準メニューへ戻したい | `%LOCALAPPDATA%\RustWindowsMenu\DISABLE_HOOK` に空ファイルを作成 (最大 1 秒で反映)。ファイルを削除すると復帰します |
+| ホストだけ止めたい | `rwm stop` (フックは残りますが、ホスト不在時は自動で標準メニューへフォールバックします) |
+| 状態を確認したい | `rwm status --json` / `rwm doctor`。`doctor` の `Kill switch`・`Host`・`Cache metrics` 行が現在の状態を示します |
+| メニューの消え残り・二重表示 | `rwm stop` → `rwm start` |
+| 完全に元へ戻したい | `rwm uninstall` (`--purge` で設定とメトリクスも削除) |
+| 詳細ログ | `RWM_LOG=debug rwm start` (標準エラー出力。ファイルログは持ちません) |
+
+検証環境・互換性マトリクス・未検証項目・計測条件・既知の制限の詳細は [docs/compatibility.md](docs/compatibility.md) を参照してください。
 
 ## ライセンス
 

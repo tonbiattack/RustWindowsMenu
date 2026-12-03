@@ -11,6 +11,7 @@ use crate::cli::{DoctorArgs, InspectArgs};
 use crate::error::CliResult;
 use crate::hookdll;
 use crate::host;
+use crate::metrics;
 use crate::output::{print, print_json};
 use crate::probe::{self, ProbeRequest};
 
@@ -101,18 +102,64 @@ pub fn run(args: &DoctorArgs) -> CliResult<ExitCode> {
     }
     match host::host_state(host::HOST_MUTEX_NAME) {
         host::HostState::Running => {
-            let detail = if SharedCacheClient::open().is_some_and(|c| c.is_valid()) {
-                "running (speculative cache active)"
-            } else {
-                "running"
-            };
-            checks.push(Check::pass("Host", detail));
+            let cache_active = SharedCacheClient::open().is_some_and(|c| c.is_valid());
+            checks.push(Check::pass(
+                "Host",
+                if cache_active {
+                    "running (speculative cache active)"
+                } else {
+                    "running (shared cache not published; rebuilds every menu)"
+                },
+            ));
         }
         host::HostState::RunningOtherIntegrity => checks.push(Check::warn(
             "Host",
             "running at another integrity level (stop it from that terminal)",
         )),
         host::HostState::Stopped => checks.push(Check::pass("Host", "stopped")),
+    }
+    if rwm_core::config::is_kill_switch_active() {
+        checks.push(Check::warn(
+            "Kill switch",
+            format!(
+                "ACTIVE: the hook is disabled while {} exists; delete it to re-enable",
+                rwm_core::config::local_data_dir()
+                    .join("DISABLE_HOOK")
+                    .display()
+            ),
+        ));
+    } else {
+        checks.push(Check::pass("Kill switch", "off"));
+    }
+    match metrics::load() {
+        Some(snapshot) if metrics::is_fresh(&snapshot) => {
+            let counters = &snapshot.counters;
+            let hit = counters
+                .hit_rate()
+                .map_or_else(|| "n/a".to_string(), |rate| format!("{:.1}%", rate * 100.0));
+            checks.push(Check::pass(
+                "Cache metrics",
+                format!(
+                    "{hit} hit over {} clicks, click-to-menu p50 {:.2} ms / p95 {:.2} ms, {} prefetches, snapshot {:.0} s old",
+                    counters.show_attempts(),
+                    snapshot.latency.p50_ms,
+                    snapshot.latency.p95_ms,
+                    counters.prefetches_built,
+                    metrics::snapshot_age_ms(&snapshot) as f64 / 1000.0
+                ),
+            ));
+        }
+        Some(snapshot) => checks.push(Check::warn(
+            "Cache metrics",
+            format!(
+                "last snapshot is {:.0} s old (host stopped or hung); run `rwm start` and open a menu",
+                metrics::snapshot_age_ms(&snapshot) as f64 / 1000.0
+            ),
+        )),
+        None => checks.push(Check::warn(
+            "Cache metrics",
+            "no snapshot yet; metrics appear after the host runs and a menu is opened",
+        )),
     }
     match classic::status() {
         Ok(status) => checks.push(Check::pass(

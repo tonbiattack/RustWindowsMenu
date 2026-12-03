@@ -88,6 +88,10 @@ pub struct BenchArgs {
     pub target: TargetArgs,
     #[arg(long, default_value_t = 5)]
     pub runs: usize,
+    /// Also sample idle CPU/memory of rwm-host and Explorer for this many seconds
+    /// (1-60). Leave the machine untouched while it runs.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=60))]
+    pub idle_seconds: Option<u64>,
     #[arg(long)]
     pub json: bool,
     #[arg(long, default_value_t = 30_000, hide = true)]

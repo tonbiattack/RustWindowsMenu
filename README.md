@@ -106,6 +106,32 @@ On an unhovered click (`--mode rwm`), `demo_capture` finished its background que
 
 On a warm speculative cache hit, shell query wait drops to **`0.000 ms`** (`IPC handoff 0.0000 ms`).
 
+### v0.4.1 Additions (Cache Statistics & Idle Cost)
+
+`rwm bench` now also reports the metrics written by the host (`%LOCALAPPDATA%\RustWindowsMenu\metrics.json`) and the idle CPU / memory footprint.
+Measured on Windows 11 26H2 (build 26300), release build, classic menu enabled:
+
+| Measurement | Value |
+|---|---:|
+| Cold root / query (file, 12 MSIX) | `462.829 ms` / `409.601 ms` |
+| Warm root p50 / p95 | `47.277 / 49.111 ms` |
+| Warm query p50 / p95 | `46.489 / 47.853 ms` |
+| IPC handoff (200 synthetic round trips) | `0.0001 ms` |
+| Idle 10 s: `rwm-host.exe` | CPU `0.00 %`, working set `15.8 MB` |
+| Idle 10 s: `explorer.exe` (reference) | CPU `0.00 %`, working set `417.0 MB` |
+| Speculative prefetches while idle | `0` |
+
+```powershell
+rwm start
+rwm bench --runs 5 --idle-seconds 10 C:\apps\RustWindowsMenu
+rwm status --json   # hit rate and click-to-menu p50/p95 after some right-clicks
+rwm stop
+```
+
+- **Click → menu** is measured from the moment the hook writes the show request until the host is about to display the popup (the in-Explorer hit test and the IPC write are not included).
+- **Hit rate** is `show_claimed / (show_claimed + show_missed)`. Clicks that the hook lets fall through to the native menu are invisible to the host, so this only covers the decisions the host could observe.
+- Verification environment, compatibility matrix, untested cases, reproduction steps and known limits are documented in [docs/compatibility.md](docs/compatibility.md) (Japanese).
+
 ### Zero-Allocation Hotpath Audit (`hotpath_cost --release`)
 
 Verified with a custom `GlobalAlloc` counter harness in [crates/rwm-core/tests/hotpath_cost.rs](crates/rwm-core/tests/hotpath_cost.rs):
@@ -137,7 +163,7 @@ rwm start | stop | run
 rwm status [--json]
 rwm doctor [PATH] [--background] [--json]
 rwm inspect [PATH] [--background] [--extended] [--json]
-rwm bench [PATH] [--background] [--runs N] [--json]
+rwm bench [PATH] [--background] [--runs N] [--idle-seconds SECS] [--json]
 rwm optimize [PATH] [--background] [--threshold-ms MS] [--apply] [--json]
 rwm preview [PATH] [--background] [--extended] [--no-animation] [--raw]
 rwm ui [PATH] [--background] [--wait]
@@ -180,6 +206,22 @@ hidden_items = []
 - **Emergency kill switch:** create an empty file at `%LOCALAPPDATA%\RustWindowsMenu\DISABLE_HOOK` to bypass the hook immediately without uninstalling.
 - Validates the installation ownership manifest (`current.json`) and rejects reparse points along ancestor paths before uninstall cleanup.
 - Falls back cleanly to Explorer's stock context menu if any state or IPC precondition does not match.
+  - A panic inside the hook trips a sticky fail-open breaker, and a host or hook DLL with a mismatched ABI / `magic` / `BUILD_ID` is never used.
+  - Show requests to the host are bounded by a 25 ms `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`); if the host does not answer, the hook builds the menu locally.
+  - A 5-second sweep re-hooks Explorer folder views after an Explorer restart.
+
+### Emergency Stop & Recovery
+
+| Situation | Action |
+|---|---|
+| Want the stock menu back right now | Create an empty file at `%LOCALAPPDATA%\RustWindowsMenu\DISABLE_HOOK` (effective within 1 s). Delete it to re-enable |
+| Stop only the host | `rwm stop` (the hook stays loaded but falls back to the stock menu while no host is alive) |
+| Inspect the current state | `rwm status --json` / `rwm doctor`; the `Kill switch`, `Host` and `Cache metrics` rows tell you where you are |
+| Stuck or duplicated menu | `rwm stop` then `rwm start` |
+| Return to a clean system | `rwm uninstall` (`--purge` also removes settings and metrics) |
+| Verbose logs | `RWM_LOG=debug rwm start` (stderr; no log files are written) |
+
+See [docs/compatibility.md](docs/compatibility.md) for the verification environment, compatibility matrix, untested cases, measurement conditions and known limits (Japanese).
 
 ## License
 

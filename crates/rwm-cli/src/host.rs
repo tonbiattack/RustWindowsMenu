@@ -34,10 +34,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual,
-    IShellView, IShellWindows, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
-    ShellWindows,
+    IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
+    SID_STopLevelBrowser, ShellWindows, Shell_NotifyIconW, CSIDL_DESKTOP, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SVGIO_BACKGROUND, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -46,8 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     SetMenuDefaultItem, SetTimer, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx,
     TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_CREATE, GWLP_USERDATA, HHOOK, HICON,
-    IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, QS_ALLINPUT,
-    SW_HIDE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
+    IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE,
+    QS_ALLINPUT, SW_HIDE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_CALLWNDPROC, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
     WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
@@ -189,7 +189,9 @@ pub fn ensure_matching_elevation(action: &str) -> CliResult<()> {
     if shell_pid == 0 {
         return Ok(());
     }
-    if let Ok(shell_proc) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) } {
+    if let Ok(shell_proc) =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+    {
         let shell_elevated = process_is_elevated(shell_proc);
         close(shell_proc);
         if shell_elevated == Some(false) {
@@ -294,8 +296,7 @@ pub fn stop_running_host(
 
 /// Closes any running Context Menu Manager UI (`rwm-host.exe --ui`) before stopping or replacing files.
 pub fn close_manager_window() {
-    let Ok(hwnd) = (unsafe { FindWindowW(w!("RustWindowsMenuManager_v1"), PCWSTR::null()) })
-    else {
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("RustWindowsMenuManager_v1"), PCWSTR::null()) }) else {
         return;
     };
     if hwnd.is_invalid() {
@@ -630,7 +631,12 @@ fn show_tray_menu(hwnd: HWND, state: &WindowState<'_>) {
     } else {
         "Exit RWM Host"
     });
-    let toggle_flags = MF_STRING | if cfg.enabled { MF_CHECKED } else { MF_UNCHECKED };
+    let toggle_flags = MF_STRING
+        | if cfg.enabled {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
     unsafe {
         let _ = AppendMenuW(
             menu,
@@ -725,10 +731,8 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let handled = catch_unwind(AssertUnwindSafe(|| {
-        let state = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-        ) as *mut WindowState<'_>;
+        let state = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+            as *mut WindowState<'_>;
         if !state.is_null() {
             if message == (*state).prefetch_msg {
                 if let Some(worker) = (*state).menu_cache {
@@ -777,6 +781,13 @@ unsafe extern "system" fn window_proc(
                 }
                 if message == WM_TIMER && wparam.0 == SWEEP_TIMER {
                     let _ = SetTimer(hwnd, SWEEP_TIMER, 5000, None);
+                    // Cheap periodic flush so `rwm bench`/`doctor`/`status` can read live numbers
+                    // without a shared-memory ABI change. Failures are non-fatal.
+                    if let Some(worker) = (*state).menu_cache {
+                        if let Err(error) = worker.metrics().save() {
+                            tracing::debug!(%error, "cannot write host metrics snapshot");
+                        }
+                    }
                 }
                 (*state).rescan();
                 return Some(LRESULT(0));
@@ -995,6 +1006,9 @@ pub fn run() -> CliResult<ExitCode> {
     drop(tray_icon);
     drop(hwnd);
     if let Some(worker) = menu_cache.take() {
+        if let Err(error) = worker.metrics().save() {
+            tracing::debug!(%error, "cannot write final host metrics snapshot");
+        }
         worker.shutdown();
     }
     drop(library);
@@ -1030,8 +1044,7 @@ fn launch_via_desktop_shell(host_exe: &Path) -> Result<(), DesktopLaunchError> {
     std::thread::Builder::new()
         .name("rwm-desktop-launch".into())
         .spawn(move || {
-            let initialized =
-                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let outcome = (|| -> windows::core::Result<()> {
                 unsafe {
                     let windows: IShellWindows =
@@ -1116,8 +1129,8 @@ pub fn start_host_exe(host_exe: &Path) -> CliResult<()> {
             host_exe.display()
         )));
     }
-    let use_desktop = std::env::var_os("RWM_DIRECT_SPAWN").is_none()
-        && std::env::var_os("CI").is_none();
+    let use_desktop =
+        std::env::var_os("RWM_DIRECT_SPAWN").is_none() && std::env::var_os("CI").is_none();
     let mut direct_child = if use_desktop {
         match launch_via_desktop_shell(host_exe) {
             Ok(()) => None,

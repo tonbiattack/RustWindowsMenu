@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::metrics::RuntimeMetrics;
 use rwm_core::config::RwmConfig;
 use rwm_core::ipc_cache::{
     edit_label_msg_id, now_tick_ms, PrefetchPayload, SharedCacheHost, ShowRequest, MAX_READY_SLOTS,
@@ -109,6 +110,10 @@ impl<M> CacheCore<M> {
 
     fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 
     fn prune_expired(&mut self, now: Instant, reserved: Option<(u64, u32)>) -> usize {
@@ -279,15 +284,9 @@ unsafe extern "system" fn track_mouse_ll_proc(
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-unsafe extern "system" fn track_key_ll_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn track_key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if code == HC_ACTION as i32
-            && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
-        {
+        if code == HC_ACTION as i32 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
             let raw = TRACK_HOOK_POPUP.load(Ordering::Acquire);
             if raw != 0 && lparam.0 != 0 {
                 let popup = HWND(raw as *mut c_void);
@@ -409,6 +408,7 @@ pub struct MenuCacheWorker {
     popup_hwnd: Arc<AtomicIsize>,
     stop_requested: Arc<AtomicBool>,
     finished: Arc<FinishNotifier>,
+    metrics: Arc<RuntimeMetrics>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -419,7 +419,11 @@ impl MenuCacheWorker {
         let popup_hwnd = Arc::new(AtomicIsize::new(0));
         let stop_requested = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(FinishNotifier::new());
-        let init_signal = Arc::new((Mutex::new(Option::<Result<(), String>>::None), Condvar::new()));
+        let metrics = Arc::new(RuntimeMetrics::new(std::process::id()));
+        let init_signal = Arc::new((
+            Mutex::new(Option::<Result<(), String>>::None),
+            Condvar::new(),
+        ));
 
         let thread = std::thread::Builder::new()
             .name("rwm-menu-sta".into())
@@ -430,6 +434,7 @@ impl MenuCacheWorker {
                 let popup_hwnd = Arc::clone(&popup_hwnd);
                 let stop_requested = Arc::clone(&stop_requested);
                 let finished = Arc::clone(&finished);
+                let metrics = Arc::clone(&metrics);
                 let init_signal = Arc::clone(&init_signal);
                 move || {
                     sta_thread_main(
@@ -439,6 +444,7 @@ impl MenuCacheWorker {
                         popup_hwnd,
                         stop_requested,
                         finished,
+                        metrics,
                         init_signal,
                     );
                 }
@@ -458,6 +464,7 @@ impl MenuCacheWorker {
                 popup_hwnd,
                 stop_requested,
                 finished,
+                metrics,
                 thread: Some(thread),
             }),
             Some(Err(err)) => {
@@ -475,10 +482,16 @@ impl MenuCacheWorker {
         &self.shared_host
     }
 
+    /// Live counters for the host's metrics snapshot; the window thread owns flushing.
+    pub fn metrics(&self) -> &Arc<RuntimeMetrics> {
+        &self.metrics
+    }
+
     pub fn on_prefetch_signal(&self) {
         let Some(payload) = self.shared_host.read_prefetch() else {
             return;
         };
+        self.metrics.record_prefetch_request();
         {
             let mut state = self.coordinator.lock().unwrap_or_else(|e| e.into_inner());
             let supersede = state
@@ -531,7 +544,12 @@ impl MenuCacheWorker {
             self.cancel_active_menu();
         }
         if accepted {
+            self.metrics.record_show_claimed();
             self.wake_sta();
+        } else if !self.is_tracking.load(Ordering::Acquire) {
+            // The click arrived before the speculative build finished, or the target was
+            // unsupported: Explorer builds or falls back on its own. Visible only here.
+            self.metrics.record_show_missed();
         }
         accepted
     }
@@ -630,7 +648,9 @@ unsafe extern "system" fn popup_window_proc(
                 return Some(LRESULT(0));
             }
             if message == WM_TIMER && wparam.0 == TRACK_WATCHDOG_TIMER {
-                if !state.menu.get().is_null() && state.had_fg.get() && GetForegroundWindow() != hwnd
+                if !state.menu.get().is_null()
+                    && state.had_fg.get()
+                    && GetForegroundWindow() != hwnd
                 {
                     let _ = EndMenu();
                 }
@@ -701,6 +721,7 @@ impl Drop for ExitMarkGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sta_thread_main(
     shared_host: Arc<SharedCacheHost>,
     coordinator: Arc<Mutex<CoordinatorState>>,
@@ -708,6 +729,7 @@ fn sta_thread_main(
     popup_hwnd_out: Arc<AtomicIsize>,
     stop_requested: Arc<AtomicBool>,
     finished: Arc<FinishNotifier>,
+    metrics: Arc<RuntimeMetrics>,
     init_signal: Arc<InitSignal>,
 ) {
     let _exit_guard = ExitMarkGuard(finished);
@@ -789,7 +811,7 @@ fn sta_thread_main(
                 Duration::from_millis(u64::from(cfg.host_cache_ttl_ms)),
             );
             cache.clear();
-            sync_cache_views(&shared_host, &coordinator, &cache, None);
+            sync_cache_views(&shared_host, &coordinator, &cache, None, &metrics);
         }
         if msg.message == WM_TIMER && msg.wParam.0 == CACHE_PRUNE_TIMER {
             let reserved = {
@@ -801,7 +823,7 @@ fn sta_thread_main(
                     .map(|p| (p.req.key_hash, p.req.clipboard_seq))
             };
             if cache.prune_expired(Instant::now(), reserved) > 0 {
-                sync_cache_views(&shared_host, &coordinator, &cache, None);
+                sync_cache_views(&shared_host, &coordinator, &cache, None, &metrics);
             }
         } else if msg.message == WM_APP_PROCESS_WORK {
             process_work(
@@ -815,6 +837,7 @@ fn sta_thread_main(
                 &cfg,
                 &mut last_seq,
                 &stop_requested,
+                &metrics,
             );
         }
         if cache.entries.is_empty() {
@@ -856,6 +879,7 @@ fn sync_cache_views(
     coordinator: &Mutex<CoordinatorState>,
     cache: &CacheCore<NativeMenu>,
     in_flight: Option<(u64, u32)>,
+    metrics: &RuntimeMetrics,
 ) {
     let slots = cache.shm_slots();
     let ready = cache.ready_keys();
@@ -866,11 +890,13 @@ fn sync_cache_views(
     }
     shared_host.set_in_flight(in_flight.map_or(0, |(h, _)| h));
     shared_host.publish_slots(&slots);
+    metrics.set_cache_entries(cache.len());
 }
 
 fn is_reparse_entry(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_FLAG) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_FLAG) != 0
     })
 }
 
@@ -890,6 +916,7 @@ fn process_work(
     cfg: &RwmConfig,
     last_seq: &mut u64,
     stop_requested: &AtomicBool,
+    metrics: &RuntimeMetrics,
 ) {
     loop {
         if stop_requested.load(Ordering::Acquire) {
@@ -897,8 +924,8 @@ fn process_work(
         }
         // 1. Check if a pending show request matches an entry already sitting in our LRU cache.
         let ready_hit = take_matching_show(coordinator, cache, shared_host);
-        if let Some((req, entry)) = ready_hit {
-            sync_cache_views(shared_host, coordinator, cache, None);
+        if let Some((req, entry, received_at)) = ready_hit {
+            sync_cache_views(shared_host, coordinator, cache, None, metrics);
             show_and_invoke(
                 popup_hwnd,
                 win_state,
@@ -906,6 +933,8 @@ fn process_work(
                 &req,
                 is_tracking,
                 shared_host,
+                received_at,
+                metrics,
             );
             drop(entry);
             continue;
@@ -940,7 +969,8 @@ fn process_work(
         else {
             continue;
         };
-        if !selection.is_local_filesystem() || selection.primary_fs_path().is_some_and(has_reparse_point)
+        if !selection.is_local_filesystem()
+            || selection.primary_fs_path().is_some_and(has_reparse_point)
         {
             continue;
         }
@@ -955,6 +985,7 @@ fn process_work(
             coordinator,
             cache,
             Some((effective_hash, current_clip)),
+            metrics,
         );
 
         let before = (cfg.pin_handler_dlls && warm_pin.should_snapshot())
@@ -986,11 +1017,13 @@ fn process_work(
                     now_tick_ms(),
                     reserved,
                 );
-                sync_cache_views(shared_host, coordinator, cache, None);
+                metrics.record_prefetch_built();
+                sync_cache_views(shared_host, coordinator, cache, None, metrics);
             }
             Err(error) => {
                 tracing::debug!(%error, "speculative menu build failed in rwm-host");
-                sync_cache_views(shared_host, coordinator, cache, None);
+                metrics.record_prefetch_failure();
+                sync_cache_views(shared_host, coordinator, cache, None, metrics);
                 let mut state = coordinator.lock().unwrap_or_else(|e| e.into_inner());
                 if state
                     .pending_show
@@ -1009,7 +1042,7 @@ fn take_matching_show(
     coordinator: &Mutex<CoordinatorState>,
     cache: &mut CacheCore<NativeMenu>,
     shared_host: &SharedCacheHost,
-) -> Option<(ShowRequest, CachedEntry<NativeMenu>)> {
+) -> Option<(ShowRequest, CachedEntry<NativeMenu>, Instant)> {
     let now = Instant::now();
     let pending = {
         let mut state = coordinator.lock().unwrap_or_else(|e| e.into_inner());
@@ -1029,7 +1062,7 @@ fn take_matching_show(
         shared_host.set_pending_show(false);
         return None;
     };
-    Some((pending.req, entry))
+    Some((pending.req, entry, pending.received_at))
 }
 
 fn activate_popup_owner(
@@ -1077,6 +1110,7 @@ fn activate_popup_owner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_and_invoke(
     popup_hwnd: HWND,
     win_state: &PopupWindowState,
@@ -1084,6 +1118,8 @@ fn show_and_invoke(
     req: &ShowRequest,
     is_tracking: &AtomicBool,
     shared_host: &SharedCacheHost,
+    received_at: Instant,
+    metrics: &RuntimeMetrics,
 ) {
     let root = HWND(req.explorer_root_hwnd as *mut c_void);
     let defview = HWND(req.defview_hwnd as *mut c_void);
@@ -1108,8 +1144,14 @@ fn show_and_invoke(
         )
         .as_bool()
         {}
-        while PeekMessageW(&mut stale, popup_hwnd, WM_CANCELMODE, WM_CANCELMODE, PM_REMOVE)
-            .as_bool()
+        while PeekMessageW(
+            &mut stale,
+            popup_hwnd,
+            WM_CANCELMODE,
+            WM_CANCELMODE,
+            PM_REMOVE,
+        )
+        .as_bool()
         {}
     }
 
@@ -1120,6 +1162,8 @@ fn show_and_invoke(
     let watchdog = got_fg.then(|| WatchdogTimerGuard::arm(popup_hwnd));
     let dismiss_hooks = (!got_fg).then(|| TrackDismissHookGuard::install(popup_hwnd));
 
+    // Time from the click being relayed by Explorer's hook to the menu being on screen.
+    metrics.record_show_displayed(received_at.elapsed());
     let selected = menu.track_only(popup_hwnd, (req.anchor_x, req.anchor_y), req.no_animation);
     let dismissed_by_click = dismiss_hooks
         .as_ref()
@@ -1160,7 +1204,8 @@ fn show_and_invoke(
                         LPARAM(0),
                     );
                 }
-            } else if let Err(error) = menu.invoke_id(cmd_id, popup_hwnd, (req.anchor_x, req.anchor_y))
+            } else if let Err(error) =
+                menu.invoke_id(cmd_id, popup_hwnd, (req.anchor_x, req.anchor_y))
             {
                 tracing::debug!(%error, "cached menu InvokeCommand failed");
             }
@@ -1228,7 +1273,10 @@ mod tests {
             cache.prune_expired(t0 + Duration::from_millis(600), Some((3, 10))),
             0
         );
-        assert_eq!(cache.prune_expired(t0 + Duration::from_millis(600), None), 1);
+        assert_eq!(
+            cache.prune_expired(t0 + Duration::from_millis(600), None),
+            1
+        );
     }
 
     #[test]
@@ -1271,7 +1319,13 @@ mod tests {
         }
         assert!(client.is_ready_or_in_flight(hash, now_tick_ms()));
         let t_check = Instant::now();
-        assert!(worker.coordinator.lock().unwrap().ready.iter().any(|r| r.key_hash == hash));
+        assert!(worker
+            .coordinator
+            .lock()
+            .unwrap()
+            .ready
+            .iter()
+            .any(|r| r.key_hash == hash));
         assert!(t_check.elapsed() < Duration::from_millis(20));
 
         worker.shutdown();
@@ -1396,7 +1450,9 @@ mod tests {
             "popup menu did not enter tracking"
         );
         assert!(client.is_host_tracking());
-        let cancel_seq = client.try_write_show(&req).expect("show write while tracking");
+        let cancel_seq = client
+            .try_write_show(&req)
+            .expect("show write while tracking");
         assert!(
             !worker.on_claim_show_signal(cancel_seq),
             "claim while tracking must be rejected & cancel"
@@ -1436,7 +1492,12 @@ mod tests {
             }
         } else {
             unsafe {
-                let _ = PostMessageW(popup_hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+                let _ = PostMessageW(
+                    popup_hwnd,
+                    WM_ACTIVATE,
+                    WPARAM(WA_INACTIVE as usize),
+                    LPARAM(0),
+                );
             }
         }
         let fg_deadline = Instant::now() + Duration::from_secs(1);
